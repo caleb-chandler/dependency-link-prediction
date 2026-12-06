@@ -303,71 +303,6 @@ class EmbeddingMap:
         """Return a (len(keys), dim) float32 array for the given node ids."""
         return self.matrix[[self.idx_of[k] for k in keys]]
 
-
-# ===================================================================
-# GRAPH LOADING FUNCTION
-# ===================================================================
-
-
-def load(fpath, compress=False):
-    fpath = str(fpath)
-    if fpath.endswith('.pkl'):
-        with open(fpath, 'rb') as f:
-            df = pickle.load(f)
-
-    elif 'csv' in fpath:  # checks for both .csv and .csv.gz
-        # downcast for better performance
-        _dtypes = {
-            'NODE_A': 'category', 'NODE_B': 'category',
-            'N_COVISITS': 'float32', 'DIST_KM_MIN': 'float32',
-            'DIST_KM_MEAN': 'float32', 'N_UIDS_A': 'float32',
-            'N_POIS_A': 'float32', 'N_VISITS_A': 'float32',
-            'N_UIDS_B': 'float32', 'N_POIS_B': 'float32',
-            'N_VISITS_B': 'float32', 'DEP': 'float32'
-        }
-        df = pd.read_csv(fpath, dtype=_dtypes)
-
-    # optional log-compression
-    if compress:
-        for col in ['DEP', 'N_COVISITS']:
-            scale_factor = 1.0 / np.median(df[col])
-            df[col] = np.log1p(df[col] * scale_factor)
-
-    G = nx.from_pandas_edgelist(
-        df,
-        source='NODE_A',
-        target='NODE_B',
-        edge_attr=['SELF_LOOP', 'DIST_KM_MIN',
-                   'DIST_KM_MEAN', 'N_COVISITS', 'DEP'],
-    )
-
-    # --- bulk assign node attrs ---
-
-    # source
-    cols_a = ['NODE_A', 'N_UIDS_A', 'N_POIS_A', 'NODE_A_COORDS', 'N_VISITS_A']
-    df_a = df[cols_a].rename(columns={
-        'NODE_A': 'node', 'N_UIDS_A': 'N_UIDS', 'N_POIS_A': 'N_POIS',
-        'NODE_A_COORDS': 'COORDS_ARR', 'N_VISITS_A': 'N_VISITS'
-    })
-
-    # target
-    cols_b = ['NODE_B', 'N_UIDS_B', 'N_POIS_B', 'NODE_B_COORDS', 'N_VISITS_B']
-    df_b = df[cols_b].rename(columns={
-        'NODE_B': 'node', 'N_UIDS_B': 'N_UIDS', 'N_POIS_B': 'N_POIS',
-        'NODE_B_COORDS': 'COORDS_ARR', 'N_VISITS_B': 'N_VISITS'
-    })
-
-    node_df = pd.concat([df_a, df_b], ignore_index=True)
-    node_df = node_df.drop_duplicates(
-        subset=['node'], keep='first').set_index('node')
-
-    node_attrs = node_df.to_dict(orient='index')
-    nx.set_node_attributes(G, node_attrs)
-
-    print(f"Nodes: {G.number_of_nodes()}")
-    print(f"Edges: {G.number_of_edges()}")
-    return G
-
 # ================================================================
 # DISTANCE-CONTROLLED SAMPLING
 # ================================================================
@@ -581,18 +516,18 @@ def fast_read_csv(fpath, custom_dtypes=None, usecols=None):
 
 
 def prepare_data(
-    _path, logistic=False, test_frac=0.5, seed=None, compress=True, weight=None, metadata=False, write=True,
+    _path, link=False, test_frac=0.5, seed=None, compress=True, weight=None, metadata=False, write=True,
     trainfile='data/train.txt', n_bins=50
 ):
     """
     1) splits the edges randomly into train and test sets, with test edges whose pois are left without 
     a training edge dropped and reported
-    2) logistic only: samples distance-controlled non-edges for both sets
+    2) link only: samples distance-controlled non-edges for both sets
     3) writes the training graph (train edges) for node2vec
 
     Parameters:
     _path (str): Path to the edge csv, agg (NODE_A/NODE_B) or poi-level (ORIGIN/DESTINATION).
-    logistic (bool, optional): Link prediction split with non-edges. Poi-level only, since agg link
+    link (bool, optional): Link prediction split with non-edges. Poi-level only, since agg link
         splits come from the external drop. Default is False (weight prediction, edges only).
     test_frac (float, optional): Fraction of edges to use for testing. Default is 0.5.
     seed (int, optional): Seed for reproducibility.
@@ -605,8 +540,8 @@ def prepare_data(
     ...) plus DIST_KM, oriented ORIGIN < DESTINATION like the edges.
 
     Returns:
-        logistic=False: {'train': pd.DataFrame, 'test': pd.DataFrame}
-        logistic=True: (train_pos, train_neg, test_pos, test_neg) as pd.DataFrames
+        link=False: {'train': pd.DataFrame, 'test': pd.DataFrame}
+        link=True: (train_pos, train_neg, test_pos, test_neg) as pd.DataFrames
     The training graph is written to 'trainfile' in both cases.
     """
     # TODO: add functionality as needed
@@ -629,14 +564,19 @@ def prepare_data(
                'TAXONOMY_ORIGIN': 'category',
                'TAXONOMY_DESTINATION': 'category'}
     edgelist = fast_read_csv(_path, custom_dtypes=_dtypes)
+
     if compress:
         edgelist['LOG_'+capweight] = np.log1p(edgelist[capweight])
+
     # universal endpoints
     node_a, node_b = ('NODE_A', 'NODE_B') if 'NODE_A' in edgelist.columns else (
         'ORIGIN', 'DESTINATION')
-    if logistic and node_a != 'ORIGIN':
+    if link and node_a != 'ORIGIN':
         raise SystemExit(
-            'Error: logistic splits are poi-level only (agg link splits come from the external drop).')
+            'Error: link splits are poi-level only (agg link splits come from the external drop).')
+
+    # randomize order so orig/dest features are symmetric
+    edgelist = edgelist.sample(frac=1, random_state=seed, ignore_index=True)
 
     # add index as col
     # TODO: add to attr dict as needed
@@ -660,7 +600,7 @@ def prepare_data(
         edgelist = edgelist[keep]
         G = G.subgraph(lcc).copy()
 
-    if logistic:
+    if link:
         # one row of attributes per poi (identical on every edge it appears in)
         nodes = edgelist_to_nodelist(
             edgelist, [node_a, node_b]).set_index('NODE')
@@ -687,7 +627,7 @@ def prepare_data(
 
     # --- distance-controlled non-edges ---
 
-    if logistic:
+    if link:
         # the sampler reads poi coordinates off the graph, and never returns an edge of G
         nx.set_node_attributes(G, nodes['LAT'].to_dict(), 'latitude')
         nx.set_node_attributes(G, nodes['LNG'].to_dict(), 'longitude')
@@ -770,7 +710,7 @@ def prepare_data(
         print("Error: Metadata branch incomplete")
         return None
 
-    if logistic:
+    if link:
         return train, train_neg, test, test_neg
     return {'train': train, 'test': test}
 
@@ -807,57 +747,8 @@ BINARY_OPERATORS = {
 # ===================================================================
 
 
-def tract_to_area(nodes, shapefile_paths=(
-        'data/geo/tl_2019_25_tract/tl_2019_25_tract.shp',
-        'data/geo/tl_2019_33_tract/tl_2019_33_tract.shp')):
-    """map POIs to their tracts' land area."""
-
-    mass_file, nh_file = shapefile_paths
-    mass_tracts = gpd.read_file(
-        mass_file, columns=['GEOID', 'ALAND'], ignore_geometry=True)
-    mass_tracts['TRACT'] = mass_tracts['GEOID'].str[:11]
-    nh_tracts = gpd.read_file(
-        nh_file, columns=['GEOID', 'ALAND'], ignore_geometry=True)
-    nh_tracts['TRACT'] = nh_tracts['GEOID'].str[:11]
-    all_tract_areas = gpd.GeoDataFrame(
-        pd.concat([mass_tracts, nh_tracts]).drop(
-            columns='GEOID').set_index('TRACT')
-    )
-    return nodes.join(all_tract_areas)
-
-
-def tract_log_densities(pos_edges, agg):
-    """log(POIs per square km of land) for every tract in the positive edges."""
-    if agg:
-        # agg nodes are tract+category buckets, so sum their POI counts per tract
-        nodes = pd.concat([
-            pos_edges[['NODE_A', 'N_POIS_A']].set_axis(
-                ['NODE', 'N_POIS'], axis=1),
-            pos_edges[['NODE_B', 'N_POIS_B']].set_axis(
-                ['NODE', 'N_POIS'], axis=1),
-        ], ignore_index=True).drop_duplicates(subset='NODE')
-        nodes['TRACT'] = nodes['NODE'].astype(str).str.split('_', n=1).str[0]
-        tract_counts = nodes.groupby('TRACT')['N_POIS'].sum().rename('count')
-    else:
-        nodes = edgelist_to_nodelist(pos_edges, ['ORIGIN', 'DESTINATION'])
-        tract_counts = nodes['GEOID'].astype(
-            str).str[:11].value_counts().rename('count')
-
-    count_to_area = tract_to_area(tract_counts.to_frame())
-    # water-only tracts have ALAND 0; tracts missing from the shapefile come back NaN
-    area_km2 = count_to_area['ALAND'].replace(0, np.nan) / 1e6
-    log_densities = np.log(count_to_area['count'] / area_km2)
-
-    bad = ~np.isfinite(log_densities)
-    if bad.any():
-        print(f"Notice: {bad.sum()} tracts with no land area or no shapefile match "
-              f"({list(log_densities.index[bad][:5])}); filled with the median log density.")
-        log_densities[bad] = log_densities[~bad].median()
-    return log_densities
-
-
 def node_to_comm(G):
-    # TODO: before you use this again have it add a step to convert df to nx.Graph
+    # TODO: if using this again have it add a step to convert df to nx.Graph
     im = Infomap("--num-trials 20")
     im_to_nx = im.add_networkx_graph(G)
     print("Running Infomap...")
@@ -869,31 +760,6 @@ def node_to_comm(G):
 
     print(
         f"Assigned {len(set(nx.get_node_attributes(G, 'community').values()))} communities")
-
-
-def add_outside_metadata(G):
-    df_temporal = pd.read_csv('data/metadata/temporal_sig.csv.gz')
-    df_income = pd.read_csv(
-        'data/metadata/income_sig.csv', compression='gzip')
-
-    # remove and renormalize nulls for income
-    income_cols = ['1', '2', '3', '4']
-    df_income[income_cols] = df_income[income_cols].div(
-        df_income[income_cols].sum(axis=1), axis=0).fillna(0.25)
-    df_income.drop(columns='NULL', inplace=True)
-
-    # combine dfs
-    df_temporal.set_index('POI_ID', inplace=True)
-    df_income.set_index('POI_ID', inplace=True)
-    df_features = df_temporal.join(df_income)
-
-    # add to node attrs
-    for poi_id in G.nodes():
-        if poi_id in df_features.index:
-            G.nodes[poi_id]['time_dist'] = df_features.loc[poi_id,
-                                                           ['0', '6', '12', '18']].values
-            G.nodes[poi_id]['inc_dist'] = df_features.loc[poi_id,
-                                                          ['1', '2', '3', '4']].values
 
 
 def haversine(lat_u, lng_u, lat_v, lng_v):
@@ -1083,21 +949,6 @@ def build_feature_matrix(
             # -1 = category not in cats
             assert (cu >= 0).all() and (cv >= 0).all()
 
-        if 'density' in features:
-            tract_u = np.asarray(
-                edges['NODE_A'].astype(str).str.split('_').str[0])
-            tract_v = np.asarray(
-                edges['NODE_B'].astype(str).str.split('_').str[0])
-            density_u = log_densities.reindex(
-                tract_u).to_numpy().reshape(-1, 1)
-            density_v = log_densities.reindex(
-                tract_v).to_numpy().reshape(-1, 1)
-            assert np.isfinite(density_u).all() and np.isfinite(density_v).all(), \
-                'density lookup hit a tract not in log_densities'
-            feature_blocks.extend(
-                [np.minimum(density_u, density_v), np.maximum(density_u, density_v)])
-            feature_names.extend(['log_density_min', 'log_density_max'])
-
         if 'pplrty' in features:
             n_i = np.asarray(np.log(edges['N_VISITS_A']))
             n_j = np.asarray(np.log(edges['N_VISITS_B']))
@@ -1116,23 +967,17 @@ def build_feature_matrix(
                 edges['TAXONOMY_DESTINATION'], categories=cats).codes
             assert (cu >= 0).all() and (cv >= 0).all()
 
-        if 'density' in features:
-            tract_u = np.asarray(edges['GEOID_ORIGIN'].astype(str).str[:11])
-            tract_v = np.asarray(
-                edges['GEOID_DESTINATION'].astype(str).str[:11])
-            density_u = log_densities.reindex(
-                tract_u).to_numpy().reshape(-1, 1)
-            density_v = log_densities.reindex(
-                tract_v).to_numpy().reshape(-1, 1)
-            assert np.isfinite(density_u).all() and np.isfinite(density_v).all(), \
-                'density lookup hit a tract not in log_densities'
-            feature_blocks.extend(
-                [np.minimum(density_u, density_v), np.maximum(density_u, density_v)])
-            feature_names.extend(['log_density_min', 'log_density_max'])
-
         if 'pplrty' in features:  # poi data has some nans
             n_i = np.nan_to_num(np.log(edges['N_VISITS_ORIGIN']))
             n_j = np.nan_to_num(np.log(edges['N_VISITS_DESTINATION']))
+
+    # density uses the same col names
+    if 'density' in features:
+        dens_u = edges['LOG_DENSITY_A']
+        dens_v = edges['LOG_DENSITY_B']
+        dens_feat = np.column_stack([dens_u, dens_v])
+        feature_blocks.append(dens_feat)
+        feature_names.extend(['log_density_u', 'log_density_v'])
 
     # --- handle feats where the only thing different is col names ---
 
@@ -1398,13 +1243,9 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
         # a full copy of the training pairs (~2 GB at poi scale); don't keep it through the fit
         del train_pairs
 
-    log_densities = None
-    if 'density' in features:
-        log_densities = tract_log_densities(train_edges, agg)
-
     _log_mem("before building train feature matrices")
     fm_args = (features, embedding_map, operator, cat_threshold, agg,
-               z_score_stats, cats, log_densities)
+               z_score_stats, cats)
     X_train_pos, _, feature_names = build_feature_matrix(train_edges, *fm_args)
     X_train_neg, _, _ = build_feature_matrix(train_non_edges, *fm_args)
     # positives on top, negatives below (same order as y_train)
@@ -1793,13 +1634,9 @@ def run_pipeline_linear(trainfile, train, test, features, weight='cov', mode='Sp
             cats = sorted(pd.unique(pd.concat(
                 [train['TAXONOMY_ORIGIN'], train['TAXONOMY_DESTINATION']])))
 
-    log_densities = None
-    if 'density' in features:
-        log_densities = tract_log_densities(train, agg)
-
     # float32 matrix plus a hand-built constant column (see run_pipeline_logistic)
     fm_kwargs = dict(agg=agg, z_score_stats=z_score_stats,
-                     cats=cats, log_densities=log_densities)
+                     cats=cats)
     X_train, _, feature_names = build_feature_matrix(
         train, features, embedding_map, operator, **fm_kwargs)
     X_train = np.hstack(
@@ -1918,3 +1755,111 @@ def run_pipeline_linear(trainfile, train, test, features, weight='cov', mode='Sp
     return {"model_results": model_results,
             "embedding_map": embedding_map,
             "pred_results": pred_results}
+
+# =====================
+# === dead/old code ===
+# =====================
+
+
+def add_outside_metadata(G):
+    df_temporal = pd.read_csv('data/metadata/temporal_sig.csv.gz')
+    df_income = pd.read_csv(
+        'data/metadata/income_sig.csv', compression='gzip')
+
+    # remove and renormalize nulls for income
+    income_cols = ['1', '2', '3', '4']
+    df_income[income_cols] = df_income[income_cols].div(
+        df_income[income_cols].sum(axis=1), axis=0).fillna(0.25)
+    df_income.drop(columns='NULL', inplace=True)
+
+    # combine dfs
+    df_temporal.set_index('POI_ID', inplace=True)
+    df_income.set_index('POI_ID', inplace=True)
+    df_features = df_temporal.join(df_income)
+
+    # add to node attrs
+    for poi_id in G.nodes():
+        if poi_id in df_features.index:
+            G.nodes[poi_id]['time_dist'] = df_features.loc[poi_id,
+                                                           ['0', '6', '12', '18']].values
+            G.nodes[poi_id]['inc_dist'] = df_features.loc[poi_id,
+                                                          ['1', '2', '3', '4']].values
+
+
+def load(fpath, compress=False):
+    fpath = str(fpath)
+    if fpath.endswith('.pkl'):
+        with open(fpath, 'rb') as f:
+            df = pickle.load(f)
+
+    elif 'csv' in fpath:  # checks for both .csv and .csv.gz
+        # downcast for better performance
+        _dtypes = {
+            'NODE_A': 'category', 'NODE_B': 'category',
+            'N_COVISITS': 'float32', 'DIST_KM_MIN': 'float32',
+            'DIST_KM_MEAN': 'float32', 'N_UIDS_A': 'float32',
+            'N_POIS_A': 'float32', 'N_VISITS_A': 'float32',
+            'N_UIDS_B': 'float32', 'N_POIS_B': 'float32',
+            'N_VISITS_B': 'float32', 'DEP': 'float32'
+        }
+        df = pd.read_csv(fpath, dtype=_dtypes)
+
+    # optional log-compression
+    if compress:
+        for col in ['DEP', 'N_COVISITS']:
+            scale_factor = 1.0 / np.median(df[col])
+            df[col] = np.log1p(df[col] * scale_factor)
+
+    G = nx.from_pandas_edgelist(
+        df,
+        source='NODE_A',
+        target='NODE_B',
+        edge_attr=['SELF_LOOP', 'DIST_KM_MIN',
+                   'DIST_KM_MEAN', 'N_COVISITS', 'DEP'],
+    )
+
+    # --- bulk assign node attrs ---
+
+    # source
+    cols_a = ['NODE_A', 'N_UIDS_A', 'N_POIS_A', 'NODE_A_COORDS', 'N_VISITS_A']
+    df_a = df[cols_a].rename(columns={
+        'NODE_A': 'node', 'N_UIDS_A': 'N_UIDS', 'N_POIS_A': 'N_POIS',
+        'NODE_A_COORDS': 'COORDS_ARR', 'N_VISITS_A': 'N_VISITS'
+    })
+
+    # target
+    cols_b = ['NODE_B', 'N_UIDS_B', 'N_POIS_B', 'NODE_B_COORDS', 'N_VISITS_B']
+    df_b = df[cols_b].rename(columns={
+        'NODE_B': 'node', 'N_UIDS_B': 'N_UIDS', 'N_POIS_B': 'N_POIS',
+        'NODE_B_COORDS': 'COORDS_ARR', 'N_VISITS_B': 'N_VISITS'
+    })
+
+    node_df = pd.concat([df_a, df_b], ignore_index=True)
+    node_df = node_df.drop_duplicates(
+        subset=['node'], keep='first').set_index('node')
+
+    node_attrs = node_df.to_dict(orient='index')
+    nx.set_node_attributes(G, node_attrs)
+
+    print(f"Nodes: {G.number_of_nodes()}")
+    print(f"Edges: {G.number_of_edges()}")
+    return G
+
+
+def tract_to_area(nodes, shapefile_paths=(
+        'data/geo/tl_2019_25_tract/tl_2019_25_tract.shp',
+        'data/geo/tl_2019_33_tract/tl_2019_33_tract.shp')):
+    """map POIs to their tracts' land area."""
+
+    mass_file, nh_file = shapefile_paths
+    mass_tracts = gpd.read_file(
+        mass_file, columns=['GEOID', 'ALAND'], ignore_geometry=True)
+    mass_tracts['TRACT'] = mass_tracts['GEOID'].str[:11]
+    nh_tracts = gpd.read_file(
+        nh_file, columns=['GEOID', 'ALAND'], ignore_geometry=True)
+    nh_tracts['TRACT'] = nh_tracts['GEOID'].str[:11]
+    all_tract_areas = gpd.GeoDataFrame(
+        pd.concat([mass_tracts, nh_tracts]).drop(
+            columns='GEOID').set_index('TRACT')
+    )
+    return nodes.join(all_tract_areas)
