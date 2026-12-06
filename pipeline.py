@@ -977,8 +977,7 @@ def build_feature_matrix(
 
     Parameters
     ----------
-    edges : list of (u, v) tuples
-    G : nx.Graph with node attributes (latitude, longitude, poi_type, total_visits)
+    edges : pd.DataFrame
     features : list of str
     embedding_map : dict  (required only when 'emb' in features)
     operator : str  (which binary operator to use for embeddings)
@@ -1073,28 +1072,16 @@ def build_feature_matrix(
         if 'ls' in features:
             pass
 
+        # --- col names if agg level ---
+
         if 'cat' in features:
-            # count encoding with sum-to-zero rule
+            # convert to categorical to grab codes (int keys) and match to nodes
             cu = pd.Categorical(
                 edges['NODE_A'].astype(str).str.split('_').str[1], categories=cats).codes
             cv = pd.Categorical(
                 edges['NODE_B'].astype(str).str.split('_').str[1], categories=cats).codes
             # -1 = category not in cats
             assert (cu >= 0).all() and (cv >= 0).all()
-
-            n = len(edges)
-            rows = np.arange(n)
-            counts = np.zeros((n, len(cats)), dtype=np.int8)
-            counts[rows, cu] += 1
-            # same-category pairs end up with a 2
-            counts[rows, cv] += 1
-
-            ref = 0  # index of the column to drop
-            cat_feat = np.delete(counts, ref, axis=1) - \
-                counts[:, [ref]]   # (n, 19), values -2..2
-            feature_blocks.append(cat_feat)
-            feature_names.extend(
-                f'cat_{c.lower()}' for i, c in enumerate(cats) if i != ref)
 
         if 'density' in features:
             tract_u = np.asarray(
@@ -1111,35 +1098,25 @@ def build_feature_matrix(
                 [np.minimum(density_u, density_v), np.maximum(density_u, density_v)])
             feature_names.extend(['log_density_min', 'log_density_max'])
 
+        if 'pplrty' in features:
+            n_i = np.asarray(np.log(edges['N_VISITS_A']))
+            n_j = np.asarray(np.log(edges['N_VISITS_B']))
+
     else:
         if 'dist' in features:
             feature_blocks.append(np.nan_to_num(
                 np.log1p(edges['DIST_KM'].to_numpy().reshape(-1, 1))))
             feature_names.append('log_dist_km')
 
+        # col names if poi level
         if 'cat' in features:
-            # same as above
             cu = pd.Categorical(
                 edges['TAXONOMY_ORIGIN'], categories=cats).codes
             cv = pd.Categorical(
                 edges['TAXONOMY_DESTINATION'], categories=cats).codes
             assert (cu >= 0).all() and (cv >= 0).all()
 
-            n = len(edges)
-            rows = np.arange(n)
-            counts = np.zeros((n, len(cats)), dtype=np.int8)
-            counts[rows, cu] += 1
-            counts[rows, cv] += 1
-
-            ref = 0
-            cat_feat = np.delete(counts, ref, axis=1) - \
-                counts[:, [ref]]
-            feature_blocks.append(cat_feat)
-            feature_names.extend(
-                f'cat_{c.lower()}' for i, c in enumerate(cats) if i != ref)
-
         if 'density' in features:
-            # same as above
             tract_u = np.asarray(edges['GEOID_ORIGIN'].astype(str).str[:11])
             tract_v = np.asarray(
                 edges['GEOID_DESTINATION'].astype(str).str[:11])
@@ -1153,31 +1130,46 @@ def build_feature_matrix(
                 [np.minimum(density_u, density_v), np.maximum(density_u, density_v)])
             feature_names.extend(['log_density_min', 'log_density_max'])
 
+        if 'pplrty' in features:  # poi data has some nans
+            n_i = np.nan_to_num(np.log(edges['N_VISITS_ORIGIN']))
+            n_j = np.nan_to_num(np.log(edges['N_VISITS_DESTINATION']))
+
+    # --- handle feats where the only thing different is col names ---
+
+    if 'cat' in features:
+        # create empty (edges, cats) matrix and fill it in
+        n = len(edges)
+        rows = np.arange(n)
+        counts_u = np.zeros((n, len(cats)), dtype=np.int8)
+        counts_v = np.zeros((n, len(cats)), dtype=np.int8)
+        # for each edge (row), take the cat code for node a in that edge and set its col to 1
+        counts_u[rows, cu] += 1
+        # same for node b
+        counts_v[rows, cv] += 1
+
+        # deviation encoding
+        ref = 0  # index of the column to drop
+        cat_feat_u = np.delete(counts_u, ref, axis=1) - \
+            counts_u[:, [ref]]   # (n, 19), values -2..2
+        cat_feat_v = np.delete(counts_v, ref, axis=1) - \
+            counts_v[:, [ref]]   # (n, 19), values -2..2
+
+        cat_feat = np.hstack([cat_feat_u, cat_feat_v])
+        feature_blocks.append(cat_feat)
+        names_u_cat = [f'cat_u_{c.lower()}' for i,
+                       c in enumerate(cats) if i != ref]
+        names_v_cat = [f'cat_v_{c.lower()}' for i,
+                       c in enumerate(cats) if i != ref]
+        feature_names.extend(names_u_cat + names_v_cat)
+
+    if 'pplrty' in features:
+        pop_feat = np.column_stack([n_i, n_j])
+        feature_blocks.append(pop_feat)
+        feature_names.extend(['visits_u', 'visits_v'])
+
     X = np.hstack(feature_blocks).astype(np.float32)
 
     return X, kept_indices, feature_names
-
-
-def _design_matrix(frames, *args, chunk_size=250_000, **kwargs):
-    """Feature matrix for the rows of `frames` (stacked in order) with a leading constant column.
-
-    Built chunk by chunk straight into one float32 array: build_feature_matrix on millions of
-    rows at once needs several times the matrix's size (the avg operator alone stacks both
-    endpoints' embedding blocks). Every row is kept. Arguments after `frames` go to
-    build_feature_matrix. Returns the matrix and its column names ('const' first).
-    """
-    X, names, row = None, None, 0
-    for edges in frames:
-        for lo in range(0, len(edges), chunk_size):
-            Xc, _, names = build_feature_matrix(
-                edges.iloc[lo:lo + chunk_size], *args, **kwargs)
-            if X is None:
-                X = np.empty(
-                    (sum(map(len, frames)), Xc.shape[1] + 1), dtype=np.float32)
-                X[:, 0] = 1.0
-            X[row:row + len(Xc), 1:] = Xc
-            row += len(Xc)
-    return X, ['const'] + names
 
 
 # ===================================================================
@@ -1410,22 +1402,19 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
     if 'density' in features:
         log_densities = tract_log_densities(train_edges, agg)
 
-    # if not agg:
-        # # TODO: remove and rework if using POI-level again
-        # if ('cbg' in features or 'tract' in features):
-        #     node_to_area(G)
-        # if 'time' in features or 'income' in features:
-        #     add_outside_metadata(G)
-
     _log_mem("before building train feature matrices")
-    # float32 with the constant column built in: half the memory of float64, with the same values
-    # since build_feature_matrix already returns float32 (the statsmodels methods that would
-    # convert it to float64 wholesale are swapped for chunked versions at the top of this file)
     fm_args = (features, embedding_map, operator, cat_threshold, agg,
                z_score_stats, cats, log_densities)
-    X_train, exog_names = _design_matrix(
-        [train_edges, train_non_edges], *fm_args)
-    feature_names = exog_names[1:]
+    X_train_pos, _, feature_names = build_feature_matrix(train_edges, *fm_args)
+    X_train_neg, _, _ = build_feature_matrix(train_non_edges, *fm_args)
+    # positives on top, negatives below (same order as y_train)
+    X_train = np.vstack([X_train_pos, X_train_neg])
+    del X_train_pos, X_train_neg
+    # leading column of ones for the intercept; built by hand because sm.add_constant
+    # would upcast to float64
+    X_train = np.hstack(
+        [np.ones((len(X_train), 1), dtype=np.float32), X_train])
+    exog_names = ['const'] + feature_names
     keep_train_pos = np.arange(len(train_edges))
     keep_train_neg = np.arange(len(train_non_edges))
     y_train = np.concatenate([
@@ -1516,7 +1505,11 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
 
     # ===== Test =====
 
-    X_test, _ = _design_matrix([test_edges, test_non_edges], *fm_args)
+    X_test_pos, _, _ = build_feature_matrix(test_edges, *fm_args)
+    X_test_neg, _, _ = build_feature_matrix(test_non_edges, *fm_args)
+    X_test = np.vstack([X_test_pos, X_test_neg])
+    del X_test_pos, X_test_neg
+    X_test = np.hstack([np.ones((len(X_test), 1), dtype=np.float32), X_test])
     y_test = np.concatenate([
         np.ones(len(test_edges)),
         np.zeros(len(test_non_edges))
@@ -1804,19 +1797,22 @@ def run_pipeline_linear(trainfile, train, test, features, weight='cov', mode='Sp
     if 'density' in features:
         log_densities = tract_log_densities(train, agg)
 
-    # float32 with the constant column built in (see run_pipeline_logistic)
+    # float32 matrix plus a hand-built constant column (see run_pipeline_logistic)
     fm_kwargs = dict(agg=agg, z_score_stats=z_score_stats,
                      cats=cats, log_densities=log_densities)
-    X_train, exog_names = _design_matrix(
-        [train], features, embedding_map, operator, **fm_kwargs)
-    feature_names = exog_names[1:]
+    X_train, _, feature_names = build_feature_matrix(
+        train, features, embedding_map, operator, **fm_kwargs)
+    X_train = np.hstack(
+        [np.ones((len(X_train), 1), dtype=np.float32), X_train])
+    exog_names = ['const'] + feature_names
     if compressed:
         y_train = train['LOG_'+capweight]
     else:
         y_train = train[capweight]
 
-    X_test, _ = _design_matrix(
-        [test], features, embedding_map, operator, **fm_kwargs)
+    X_test, _, _ = build_feature_matrix(
+        test, features, embedding_map, operator, **fm_kwargs)
+    X_test = np.hstack([np.ones((len(X_test), 1), dtype=np.float32), X_test])
     if compressed:
         y_test = test['LOG_'+capweight]
     else:
