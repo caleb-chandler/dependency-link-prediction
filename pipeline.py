@@ -972,7 +972,7 @@ def build_feature_matrix(
             # -1 = category not in cats
             assert (cu >= 0).all() and (cv >= 0).all()
 
-        if 'density' in features:
+        if 'dens' in features:
             dens_u = edges['LOG_DENS_A']
             dens_v = edges['LOG_DENS_B']
 
@@ -994,7 +994,7 @@ def build_feature_matrix(
                 edges['TAXONOMY_DESTINATION'], categories=cats).codes
             assert (cu >= 0).all() and (cv >= 0).all()
 
-        if 'density' in features:
+        if 'dens' in features:
             dens_u = edges['LOG_DENS_ORIGIN']
             dens_v = edges['LOG_DENS_DESTINATION']
 
@@ -1030,7 +1030,7 @@ def build_feature_matrix(
                        c in enumerate(cats) if i != ref]
         feature_names.extend(names_u_cat + names_v_cat)
 
-    if 'density' in features:
+    if 'dens' in features:
         dens_feat = np.column_stack([dens_u, dens_v])
         feature_blocks.append(dens_feat)
         feature_names.extend(['log_density_u', 'log_density_v'])
@@ -1043,6 +1043,49 @@ def build_feature_matrix(
     X = np.hstack(feature_blocks).astype(np.float32)
 
     return X, kept_indices, feature_names
+
+
+def chunked_design_matrix(edge_frames, *feature_args, rows_per_chunk=250_000, **feature_kwargs):
+    """Feature matrix for all rows of `edge_frames` (stacked in the order given), with a
+    leading column of ones for the intercept.
+
+    Built a chunk of rows at a time, each chunk written straight into its place in one
+    preallocated float32 matrix. Building millions of rows in a single build_feature_matrix
+    call needs several times the final matrix's memory (both endpoints' embedding blocks, the
+    operator output, the stacked blocks and their float32 copy all exist at once), and
+    stacking finished pieces with np.vstack / np.hstack would copy the whole matrix again.
+
+    This is only valid because build_feature_matrix computes every row independently: anything
+    learned from the data (cats, z_score_stats) is passed in, so a chunk's rows come out the
+    same as they would in one big call.
+
+    Arguments after `edge_frames` go to build_feature_matrix unchanged.
+    Returns the matrix and its column names ('const' first).
+    """
+    total_rows = sum(len(frame) for frame in edge_frames)
+    design_matrix = None        # allocated once the first chunk tells us the column count
+    column_names = None
+    next_free_row = 0           # where the next chunk's rows go in design_matrix
+
+    for frame in edge_frames:
+        for chunk_start in range(0, len(frame), rows_per_chunk):
+            chunk = frame.iloc[chunk_start:chunk_start + rows_per_chunk]
+            chunk_features, _, column_names = build_feature_matrix(
+                chunk, *feature_args, **feature_kwargs)
+
+            if design_matrix is None:
+                # +1 column for the intercept
+                n_columns = chunk_features.shape[1] + 1
+                design_matrix = np.empty(
+                    (total_rows, n_columns), dtype=np.float32)
+                design_matrix[:, 0] = 1.0
+
+            chunk_rows = len(chunk_features)
+            design_matrix[next_free_row:next_free_row +
+                          chunk_rows, 1:] = chunk_features
+            next_free_row += chunk_rows
+
+    return design_matrix, ['const'] + column_names
 
 
 # ===================================================================
@@ -1160,7 +1203,7 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
     if not agg:
         if features == 'all' or features == ['all']:
             features = ['emb', 'dist', 'cat',
-                        'comm', 'time', 'income', 'density']
+                        'comm', 'time', 'income', 'dens']
     else:
         if features == 'all' or features == ['all']:
             features = ['emb', 'dist', 'comm', 'time', 'income']
@@ -1281,16 +1324,11 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
     _log_mem("before building train feature matrices")
     fm_args = (features, embedding_map, operator, cat_threshold, agg,
                z_score_stats, cats)
-    X_train_pos, _, feature_names = build_feature_matrix(train_edges, *fm_args)
-    X_train_neg, _, _ = build_feature_matrix(train_non_edges, *fm_args)
-    # positives on top, negatives below (same order as y_train)
-    X_train = np.vstack([X_train_pos, X_train_neg])
-    del X_train_pos, X_train_neg
-    # leading column of ones for the intercept; built by hand because sm.add_constant
-    # would upcast to float64
-    X_train = np.hstack(
-        [np.ones((len(X_train), 1), dtype=np.float32), X_train])
-    exog_names = ['const'] + feature_names
+    # positives on top, negatives below (same order as y_train); the intercept column is
+    # built in (sm.add_constant would upcast to float64)
+    X_train, exog_names = chunked_design_matrix(
+        [train_edges, train_non_edges], *fm_args)
+    feature_names = exog_names[1:]
     keep_train_pos = np.arange(len(train_edges))
     keep_train_neg = np.arange(len(train_non_edges))
     y_train = np.concatenate([
@@ -1381,11 +1419,7 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
 
     # ===== Test =====
 
-    X_test_pos, _, _ = build_feature_matrix(test_edges, *fm_args)
-    X_test_neg, _, _ = build_feature_matrix(test_non_edges, *fm_args)
-    X_test = np.vstack([X_test_pos, X_test_neg])
-    del X_test_pos, X_test_neg
-    X_test = np.hstack([np.ones((len(X_test), 1), dtype=np.float32), X_test])
+    X_test, _ = chunked_design_matrix([test_edges, test_non_edges], *fm_args)
     y_test = np.concatenate([
         np.ones(len(test_edges)),
         np.zeros(len(test_non_edges))
@@ -1676,22 +1710,19 @@ def run_pipeline_linear(trainfile, train, test, features, weight='cov', mode='Sp
             cats = sorted(pd.unique(pd.concat(
                 [train['TAXONOMY_ORIGIN'], train['TAXONOMY_DESTINATION']])))
 
-    # float32 matrix plus a hand-built constant column (see run_pipeline_logistic)
+    # float32 matrix with the intercept column built in (see chunked_design_matrix)
     fm_kwargs = dict(agg=agg, z_score_stats=z_score_stats,
                      cats=cats)
-    X_train, _, feature_names = build_feature_matrix(
-        train, features, embedding_map, operator, **fm_kwargs)
-    X_train = np.hstack(
-        [np.ones((len(X_train), 1), dtype=np.float32), X_train])
-    exog_names = ['const'] + feature_names
+    X_train, exog_names = chunked_design_matrix(
+        [train], features, embedding_map, operator, **fm_kwargs)
+    feature_names = exog_names[1:]
     if compressed:
         y_train = train['LOG_'+capweight]
     else:
         y_train = train[capweight]
 
-    X_test, _, _ = build_feature_matrix(
-        test, features, embedding_map, operator, **fm_kwargs)
-    X_test = np.hstack([np.ones((len(X_test), 1), dtype=np.float32), X_test])
+    X_test, _ = chunked_design_matrix(
+        [test], features, embedding_map, operator, **fm_kwargs)
     if compressed:
         y_test = test['LOG_'+capweight]
     else:
