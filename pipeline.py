@@ -575,9 +575,6 @@ def prepare_data(
         raise SystemExit(
             'Error: link splits are poi-level only (agg link splits come from the external drop).')
 
-    # randomize order so orig/dest features are symmetric
-    edgelist = edgelist.sample(frac=1, random_state=seed, ignore_index=True)
-
     # add index as col
     # TODO: add to attr dict as needed
     # attrs = {
@@ -819,6 +816,32 @@ def edgelist_to_nodelist(df, names):
     return pd.concat([orig, dest], ignore_index=True).drop_duplicates(subset='NODE')
 
 
+def randomize_orientation(dfs, rng):
+    """Swap endpoints on a random half of each frame's rows, moving every paired _A/_B column
+    (node ids included) together."""
+    out = []
+    for df in dfs:
+        df = df.copy()
+        flip = rng.random(len(df)) < 0.5
+        pairs = [(c, c[:-2] + '_B') for c in df.columns
+                 if c.endswith('_A') and c[:-2] + '_B' in df.columns]   # includes NODE_A/NODE_B
+        for ca, cb in pairs:
+            if isinstance(df[ca].dtype, pd.CategoricalDtype):
+                # swap category codes, not strings, so the columns stay categorical
+                cats = df[ca].cat.categories.union(df[cb].cat.categories)
+                ka = df[ca].cat.set_categories(cats).cat.codes.to_numpy()
+                kb = df[cb].cat.set_categories(cats).cat.codes.to_numpy()
+                df[ca] = pd.Categorical.from_codes(
+                    np.where(flip, kb, ka), categories=cats)
+                df[cb] = pd.Categorical.from_codes(
+                    np.where(flip, ka, kb), categories=cats)
+            else:
+                va, vb = df[ca].to_numpy(), df[cb].to_numpy()
+                df[ca], df[cb] = np.where(flip, vb, va), np.where(flip, va, vb)
+        out.append(df)
+    return out
+
+
 def build_feature_matrix(
         edges, features, embedding_map, operator='hadamard', cat_threshold=1, agg=False,
         z_score_stats=None, cats=None, log_densities=None
@@ -949,6 +972,10 @@ def build_feature_matrix(
             # -1 = category not in cats
             assert (cu >= 0).all() and (cv >= 0).all()
 
+        if 'density' in features:
+            dens_u = edges['LOG_DENS_A']
+            dens_v = edges['LOG_DENS_B']
+
         if 'pplrty' in features:
             n_i = np.asarray(np.log(edges['N_VISITS_A']))
             n_j = np.asarray(np.log(edges['N_VISITS_B']))
@@ -959,7 +986,7 @@ def build_feature_matrix(
                 np.log1p(edges['DIST_KM'].to_numpy().reshape(-1, 1))))
             feature_names.append('log_dist_km')
 
-        # col names if poi level
+        # --- col names if poi level ---
         if 'cat' in features:
             cu = pd.Categorical(
                 edges['TAXONOMY_ORIGIN'], categories=cats).codes
@@ -967,17 +994,13 @@ def build_feature_matrix(
                 edges['TAXONOMY_DESTINATION'], categories=cats).codes
             assert (cu >= 0).all() and (cv >= 0).all()
 
+        if 'density' in features:
+            dens_u = edges['LOG_DENS_ORIGIN']
+            dens_v = edges['LOG_DENS_DESTINATION']
+
         if 'pplrty' in features:  # poi data has some nans
             n_i = np.nan_to_num(np.log(edges['N_VISITS_ORIGIN']))
             n_j = np.nan_to_num(np.log(edges['N_VISITS_DESTINATION']))
-
-    # density uses the same col names
-    if 'density' in features:
-        dens_u = edges['LOG_DENSITY_A']
-        dens_v = edges['LOG_DENSITY_B']
-        dens_feat = np.column_stack([dens_u, dens_v])
-        feature_blocks.append(dens_feat)
-        feature_names.extend(['log_density_u', 'log_density_v'])
 
     # --- handle feats where the only thing different is col names ---
 
@@ -1006,6 +1029,11 @@ def build_feature_matrix(
         names_v_cat = [f'cat_v_{c.lower()}' for i,
                        c in enumerate(cats) if i != ref]
         feature_names.extend(names_u_cat + names_v_cat)
+
+    if 'density' in features:
+        dens_feat = np.column_stack([dens_u, dens_v])
+        feature_blocks.append(dens_feat)
+        feature_names.extend(['log_density_u', 'log_density_v'])
 
     if 'pplrty' in features:
         pop_feat = np.column_stack([n_i, n_j])
@@ -1120,6 +1148,13 @@ def run_pipeline_logistic(trainfile, train_edges, train_non_edges, test_edges, t
     # universal endpoints
     node_a, node_b = ('NODE_A', 'NODE_B') if 'NODE_A' in train_edges.columns else (
         'ORIGIN', 'DESTINATION')
+
+    # randomize orig/dest order if agg so features are symmetric
+    if agg:
+        rng = np.random.default_rng(seed)
+        train_edges, train_non_edges, test_edges, test_non_edges = randomize_orientation(
+            [train_edges, train_non_edges, test_edges, test_non_edges], rng
+        )
 
     # TODO: update
     if not agg:
@@ -1536,6 +1571,13 @@ def run_pipeline_linear(trainfile, train, test, features, weight='cov', mode='Sp
     # universal endpoints
     node_a, node_b = ('NODE_A', 'NODE_B') if 'NODE_A' in train.columns else (
         'ORIGIN', 'DESTINATION')
+
+    # randomize orig/dest order if agg so features are symmetric
+    if agg:
+        rng = np.random.default_rng(seed)
+        train, test = randomize_orientation(
+            [train, test], rng
+        )
 
     capweight = 'DEP' if weight == 'dep' else (
         'N_COVISITS' if weight == 'cov' else None)
